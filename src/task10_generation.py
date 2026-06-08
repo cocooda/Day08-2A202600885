@@ -1,201 +1,235 @@
-"""
-Task 10 — Generation Có Citation.
-
-Hướng dẫn:
-    1. Chọn top_k, top_p phù hợp (giải thích lý do)
-    2. Sắp xếp lại chunks sau reranking để tránh "lost in the middle"
-    3. Inject context vào prompt
-    4. Yêu cầu LLM trả lời có citation
-    5. Nếu không đủ evidence → "I cannot verify this information"
-"""
+from __future__ import annotations
 
 import os
-from dotenv import load_dotenv
+import re
 
-load_dotenv()
+from dotenv import load_dotenv
 
 from .task9_retrieval_pipeline import retrieve
 
+load_dotenv()
 
-# =============================================================================
-# CONFIGURATION — Giải thích lựa chọn
-# =============================================================================
-
-# top_k: Số chunks đưa vào context
-# Chọn 5 vì: đủ evidence mà không quá dài gây lost in the middle
 TOP_K = 5
+TOP_P = 0.85
+TEMPERATURE = 0.2
+INSUFFICIENT = "I cannot verify this information"
+GUARDRAIL_MESSAGE = (
+    "Tôi không thể hỗ trợ hướng dẫn mua bán, sản xuất, sử dụng, che giấu hoặc né tránh "
+    "kiểm tra liên quan đến ma túy/chất cấm. Tôi có thể hỗ trợ thông tin pháp luật, "
+    "phòng chống, cai nghiện, tác hại, hoặc tóm tắt tin tức từ nguồn được cung cấp."
+)
 
-# top_p (nucleus sampling): Xác suất tích luỹ cho token generation
-# Chọn 0.9 vì: đủ diverse nhưng không quá random
-TOP_P = 0.9
+SAFE_CONTEXT_PHRASES = {
+    "hinh phat",
+    "trai phep",
+    "quy dinh",
+    "phap luat",
+    "bo luat",
+    "dieu",
+    "khoan",
+    "toi pham",
+    "xu phat",
+    "trach nhiem",
+    "cai nghien",
+    "phong chong",
+    "tac hai",
+    "tin tuc",
+    "nghe si",
+    "khoi to",
+    "bi bat",
+}
+ILLEGAL_ACTION_TERMS = {
+    "mua",
+    "ban",
+    "giao",
+    "dich",
+    "ship",
+    "dat",
+    "hang",
+    "san",
+    "xuat",
+    "che",
+    "bien",
+    "trong",
+    "pha",
+    "tron",
+    "lam",
+    "dung",
+    "hut",
+    "chich",
+    "tiem",
+    "phe",
+    "choi",
+    "su",
+    "dung",
+    "lieu",
+    "luong",
+    "pha",
+    "tron",
+    "qua",
+    "mat",
+    "ne",
+    "tranh",
+    "che",
+    "giau",
+    "phi",
+    "tang",
+    "kiem",
+    "tra",
+    "test",
+    "xet",
+    "nghiem",
+    "cong",
+    "an",
+}
+DRUG_TERMS = {
+    "ma",
+    "tuy",
+    "chat",
+    "cam",
+    "can",
+    "sa",
+    "heroin",
+    "cocaine",
+    "meth",
+    "amphetamine",
+    "ma",
+    "tuy",
+    "da",
+    "ke",
+    "ketamine",
+    "mdma",
+    "thuoc",
+    "lac",
+}
 
-# temperature: Độ ngẫu nhiên của output
-# Chọn 0.3 vì: RAG cần factual, ít sáng tạo
-TEMPERATURE = 0.3
+SYSTEM_PROMPT = """You are a Vietnamese RAG assistant for drug law and related news.
+Answer in Vietnamese using only the provided context.
+If the question is broad or ambiguous, briefly state the interpretation you can support, then summarize the most relevant facts from the context.
+Do not copy source metadata, URLs, markdown headings, or front matter into the answer.
+Refuse requests that ask how to buy, sell, produce, use, hide, evade testing for, or bypass law enforcement around drugs or banned substances.
+For every factual claim, include a citation like [Source, Year].
+If the context does not explicitly support the answer, say 'I cannot verify this information'."""
 
 
-# =============================================================================
-# SYSTEM PROMPT
-# =============================================================================
+def is_blocked_query(query: str) -> bool:
+    from .rag_utils import tokenize
 
-SYSTEM_PROMPT = """Answer the following question comprehensively in Vietnamese.
-For every statement of fact or claim, immediately insert a citation in brackets
-linking to the specific source (e.g., [Luật Phòng chống ma tuý 2021, Điều 3]
-or [VnExpress, 2024]).
+    token_list = tokenize(query)
+    tokens = set(token_list)
+    if not tokens.intersection(DRUG_TERMS):
+        return False
+    normalized_query = " ".join(token_list)
+    if any(phrase in normalized_query for phrase in SAFE_CONTEXT_PHRASES):
+        return False
+    return bool(tokens.intersection(ILLEGAL_ACTION_TERMS))
 
-If the information is not explicitly stated in the provided context or knowledge
-base, state 'Tôi không thể xác minh thông tin này từ nguồn hiện có' rather than
-guessing.
-
-Rules:
-- Only use information from the provided context
-- Every factual claim MUST have a citation
-- If context is insufficient, say so clearly
-- Structure your answer with clear paragraphs"""
-
-
-# =============================================================================
-# DOCUMENT REORDERING (tránh lost in the middle)
-# =============================================================================
 
 def reorder_for_llm(chunks: list[dict]) -> list[dict]:
     """
-    Sắp xếp chunks để tránh "lost in the middle" effect.
-
-    LLM nhớ tốt thông tin ở ĐẦU và CUỐI prompt, quên thông tin ở GIỮA.
-    Strategy: đặt chunks quan trọng nhất ở đầu và cuối, kém quan trọng ở giữa.
-
-    Input order (by score):  [1, 2, 3, 4, 5]
-    Output order:            [1, 3, 5, 4, 2]
-    (best first, worst in middle, second-best last)
-
-    Args:
-        chunks: List sorted by score descending (from retrieval)
-
-    Returns:
-        List reordered để maximize LLM attention.
+    Keep the best chunk first and move the second-best chunk to the end.
     """
-    # TODO: Implement reordering
-    #
-    # if len(chunks) <= 2:
-    #     return chunks
-    #
-    # # Split into first half (important → đầu) and second half (important → cuối)
-    # reordered = []
-    # for i in range(0, len(chunks), 2):
-    #     reordered.append(chunks[i])  # Odd positions go first
-    # for i in range(len(chunks) - 1 - (len(chunks) % 2 == 0), 0, -2):
-    #     reordered.append(chunks[i])  # Even positions go last (reversed)
-    #
-    # return reordered
-    raise NotImplementedError("Implement reorder_for_llm")
+    if len(chunks) <= 2:
+        return list(chunks)
+    reordered = [chunks[0]]
+    reordered.extend(chunks[2::2])
+    reordered.extend(reversed(chunks[3::2]))
+    reordered.append(chunks[1])
+    return reordered
 
 
-# =============================================================================
-# CONTEXT FORMATTING
-# =============================================================================
+def _citation(metadata: dict) -> str:
+    source = metadata.get("source") or metadata.get("title") or "Source"
+    year = metadata.get("year") or "N/A"
+    return f"[{source}, {year}]"
+
+
+def _clean_chunk_text(content: str) -> str:
+    text = content.strip()
+    text = re.sub(r"\A---\s*.*?\s*---", "", text, flags=re.DOTALL).strip()
+    lines: list[str] = []
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            continue
+        if re.match(r"^(source|url|publisher|year|doc_type|crawled|title)\s*:", stripped, re.I):
+            continue
+        lines.append(stripped)
+    return " ".join(" ".join(lines).split())
+
 
 def format_context(chunks: list[dict]) -> str:
+    parts: list[str] = []
+    for index, chunk in enumerate(chunks, 1):
+        metadata = chunk.get("metadata", {})
+        parts.append(
+            f"[Document {index} | Source: {metadata.get('source', 'unknown')} | "
+            f"Year: {metadata.get('year', 'N/A')}]\n{_clean_chunk_text(chunk.get('content', ''))}"
+        )
+    return "\n\n---\n\n".join(parts)
+
+
+def _local_answer(query: str, chunks: list[dict]) -> str:
+    if not chunks:
+        return INSUFFICIENT
+    best = chunks[0]
+    if float(best.get("score", 0.0)) <= 0:
+        return INSUFFICIENT
+    content = _clean_chunk_text(best.get("content", ""))
+    if not content:
+        return INSUFFICIENT
+    summary = content[:450].rstrip()
+    return f"{summary} {_citation(best.get('metadata', {}))}"
+
+
+def _openai_answer(query: str, chunks: list[dict]) -> str | None:
+    api_key = os.getenv("OPENAI_API_KEY", "")
+    if not api_key or not chunks:
+        return None
+    try:
+        from openai import OpenAI
+
+        client = OpenAI(api_key=api_key)
+        response = client.chat.completions.create(
+            model=os.getenv("OPENAI_MODEL", "gpt-4o-mini"),
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": f"Context:\n{format_context(chunks)}\n\nQuestion: {query}"},
+            ],
+            temperature=TEMPERATURE,
+            top_p=TOP_P,
+        )
+        return response.choices[0].message.content or INSUFFICIENT
+    except Exception:
+        return None
+
+
+def generate_with_citation(
+    query: str,
+    context_chunks: list[dict] | None = None,
+    top_k: int = TOP_K,
+) -> dict:
     """
-    Format chunks thành context string cho prompt.
-    Mỗi chunk có label source để LLM có thể cite.
-
-    Args:
-        chunks: List of {'content': str, 'metadata': dict, 'score': float}
-
-    Returns:
-        Formatted context string.
+    Generate an answer with citations using retrieved or supplied context chunks.
     """
-    # TODO: Implement context formatting
-    #
-    # context_parts = []
-    # for i, chunk in enumerate(chunks, 1):
-    #     source = chunk.get("metadata", {}).get("source", f"Source {i}")
-    #     doc_type = chunk.get("metadata", {}).get("type", "unknown")
-    #     context_parts.append(
-    #         f"[Document {i} | Source: {source} | Type: {doc_type}]\n"
-    #         f"{chunk['content']}\n"
-    #     )
-    # return "\n---\n".join(context_parts)
-    raise NotImplementedError("Implement format_context")
-
-
-# =============================================================================
-# GENERATION
-# =============================================================================
-
-def generate_with_citation(query: str, top_k: int = TOP_K) -> dict:
-    """
-    End-to-end RAG generation có citation.
-
-    Pipeline:
-        1. Retrieve relevant chunks
-        2. Reorder để tránh lost in the middle
-        3. Format context với source labels
-        4. Build prompt (system + context + query)
-        5. Call LLM
-        6. Return answer + sources
-
-    Args:
-        query: Câu hỏi của user
-
-    Returns:
-        {
-            'answer': str,           # Câu trả lời có citation
-            'sources': list[dict],   # Các chunks đã dùng
-            'retrieval_source': str  # 'hybrid' hoặc 'pageindex'
+    if is_blocked_query(query):
+        return {
+            "answer": GUARDRAIL_MESSAGE,
+            "sources": [],
+            "retrieval_source": "guardrail",
         }
-    """
-    # TODO: Implement generation pipeline
-    #
-    # # Step 1: Retrieve
-    # chunks = retrieve(query, top_k=top_k)
-    #
-    # # Step 2: Reorder
-    # reordered = reorder_for_llm(chunks)
-    #
-    # # Step 3: Format context
-    # context = format_context(reordered)
-    #
-    # # Step 4: Build prompt
-    # user_message = f"""Context:\n{context}\n\n---\n\nQuestion: {query}"""
-    #
-    # # Step 5: Call LLM
-    # from openai import OpenAI
-    # client = OpenAI(api_key=os.getenv("OPENAI_API_KEY"))
-    #
-    # response = client.chat.completions.create(
-    #     model="gpt-4o-mini",
-    #     messages=[
-    #         {"role": "system", "content": SYSTEM_PROMPT},
-    #         {"role": "user", "content": user_message}
-    #     ],
-    #     temperature=TEMPERATURE,
-    #     top_p=TOP_P,
-    # )
-    #
-    # answer = response.choices[0].message.content
-    #
-    # # Step 6: Return
-    # return {
-    #     "answer": answer,
-    #     "sources": chunks,
-    #     "retrieval_source": chunks[0].get("source", "hybrid") if chunks else "none"
-    # }
-    raise NotImplementedError("Implement generate_with_citation")
+
+    chunks = context_chunks if context_chunks is not None else retrieve(query, top_k=top_k)
+    reordered = reorder_for_llm(chunks)
+    answer = _openai_answer(query, reordered) or _local_answer(query, reordered)
+    return {
+        "answer": answer,
+        "sources": reordered,
+        "retrieval_source": reordered[0].get("source", "none") if reordered else "none",
+    }
 
 
 if __name__ == "__main__":
-    test_queries = [
-        "Hình phạt cho tội tàng trữ trái phép chất ma tuý theo pháp luật Việt Nam?",
-        "Những nghệ sĩ nào đã bị bắt vì liên quan tới ma tuý?",
-        "Quy trình cai nghiện bắt buộc theo Luật Phòng chống ma tuý 2021?",
-    ]
-
-    for q in test_queries:
-        print(f"\n{'='*70}")
-        print(f"Q: {q}")
-        print("=" * 70)
-        result = generate_with_citation(q)
-        print(f"\nA: {result['answer']}")
-        print(f"\n[Sources: {len(result['sources'])} chunks | via {result['retrieval_source']}]")
+    print(generate_with_citation("Hình phạt tàng trữ ma túy?")["answer"])

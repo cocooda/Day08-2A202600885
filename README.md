@@ -46,6 +46,22 @@ day_08_rag_pipeline_v2/
 
 ---
 
+## Chatbot Demo
+
+Chạy ứng dụng chatbot Streamlit để hỏi đáp về pháp luật ma túy và tin tức liên quan.
+
+```bash
+pip install -r requirements.txt
+streamlit run app.py
+```
+
+- Giao diện chat đơn giản, ready demo
+- Trả lời kèm citation từ tài liệu nguồn
+- Lưu giữ follow-up question trong phiên
+- Hiển thị các nguồn tài liệu đã dùng
+
+---
+
 ## Nhiệm Vụ Chi Tiết
 
 ### Task 1 — Thu Thập Văn Bản Pháp Luật (Cá nhân)

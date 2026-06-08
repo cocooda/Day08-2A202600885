@@ -1,66 +1,50 @@
-"""
-Task 5 — Semantic Search Module.
+from __future__ import annotations
 
-Viết module tìm kiếm ngữ nghĩa (dense retrieval) trên vector store.
+import math
 
-Yêu cầu:
-    - Input: query string + top_k
-    - Output: danh sách chunks có score, sorted descending
-    - Phải tương thích với embedding model và vector store ở Task 4
-"""
+from .rag_utils import cosine_similarity, load_chunks, stable_result, term_vector, tokenize
+
+
+def _idf_weights(chunks: list[dict]) -> dict[str, float]:
+    doc_count = len(chunks)
+    dfs: dict[str, int] = {}
+    for chunk in chunks:
+        for token in set(tokenize(chunk.get("content", ""))):
+            dfs[token] = dfs.get(token, 0) + 1
+    return {token: math.log((doc_count + 1) / (df + 1)) + 1.0 for token, df in dfs.items()}
+
+
+def _tfidf_vector(text: str, idf: dict[str, float]) -> dict[str, float]:
+    vector = term_vector(tokenize(text))
+    return {token: value * idf.get(token, 1.0) for token, value in vector.items()}
 
 
 def semantic_search(query: str, top_k: int = 10) -> list[dict]:
     """
-    Tìm kiếm ngữ nghĩa sử dụng vector similarity.
+    Return chunks ranked by local TF-IDF cosine similarity.
 
-    Args:
-        query: Câu truy vấn
-        top_k: Số lượng kết quả tối đa
-
-    Returns:
-        List of {
-            'content': str,      # Nội dung chunk
-            'score': float,      # Cosine similarity score
-            'metadata': dict     # source, doc_type, chunk_index
-        }
-        Sorted by score descending.
+    This is an isolated semantic-search fallback for offline tests when no
+    embedding model or vector database is configured.
     """
-    # TODO: Implement semantic search
-    #
-    # Bước 1: Embed query bằng cùng model ở Task 4
-    # Bước 2: Query vector store (cosine similarity)
-    # Bước 3: Return top_k results
-    #
-    # Ví dụ với Weaviate:
-    # import weaviate
-    # from sentence_transformers import SentenceTransformer
-    #
-    # model = SentenceTransformer("BAAI/bge-m3")
-    # query_embedding = model.encode(query).tolist()
-    #
-    # client = weaviate.connect_to_local()
-    # collection = client.collections.get("DrugLawDocs")
-    #
-    # results = collection.query.near_vector(
-    #     near_vector=query_embedding,
-    #     limit=top_k,
-    #     return_metadata=MetadataQuery(distance=True)
-    # )
-    #
-    # return [
-    #     {
-    #         "content": obj.properties["content"],
-    #         "score": 1 - obj.metadata.distance,  # distance → similarity
-    #         "metadata": {"source": obj.properties["source"], ...}
-    #     }
-    #     for obj in results.objects
-    # ]
-    raise NotImplementedError("Implement semantic_search")
+    if top_k <= 0 or not query.strip():
+        return []
+    chunks = load_chunks()
+    if not chunks:
+        return []
+
+    idf = _idf_weights(chunks)
+    query_vector = _tfidf_vector(query, idf)
+    results: list[dict] = []
+    for chunk in chunks:
+        content = chunk.get("content", "")
+        score = cosine_similarity(query_vector, _tfidf_vector(content, idf))
+        if score > 0:
+            results.append(stable_result(content, score, chunk.get("metadata", {})))
+
+    results.sort(key=lambda item: item["score"], reverse=True)
+    return results[:top_k]
 
 
 if __name__ == "__main__":
-    # Test
-    results = semantic_search("hình phạt cho tội tàng trữ ma tuý", top_k=5)
-    for r in results:
-        print(f"[{r['score']:.3f}] {r['content'][:100]}...")
+    for result in semantic_search("hình phạt ma túy", top_k=5):
+        print(result["score"], result["metadata"].get("source"))
